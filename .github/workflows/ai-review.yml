@@ -79,7 +79,7 @@ jobs:
             вкажи її номер. Усе інше — warning або note з condition 0. line — номер рядка
             в новій версії файлу. Не вигадуй файли й рядки, яких немає в diff.
           claude_args: |
-            --model claude-opus-5-5
+            --model claude-sonnet-5-5
             --max-turns 20
             --max-budget-usd 1
             --bare
@@ -88,6 +88,12 @@ jobs:
             --permission-mode dontAsk
             --allowedTools "Read,Grep,Glob"
             --json-schema '{"type":"object","properties":{"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","properties":{"severity":{"type":"string","enum":["blocker","warning","note"]},"condition":{"type":"integer"},"file":{"type":"string"},"line":{"type":"integer"},"message":{"type":"string"}},"required":["severity","condition","file","line","message"]}}},"required":["summary","findings"]}'
+
+      - name: "Діагностика курсу: вивід першого проходу"
+        if: always()
+        env:
+          EXEC: ${{ steps.review.outputs.execution_file }}
+        run: mkdir -p "$RUNNER_TEMP/diag" && cp "$EXEC" "$RUNNER_TEMP/diag/exec-pass1.json" || true
 
       - name: Передати зауваження на перевірку
         env:
@@ -108,7 +114,7 @@ jobs:
             того самого файлу й напиши про це в повідомленні. Поверни залишені
             зауваження за схемою.
           claude_args: |
-            --model claude-opus-5-5
+            --model claude-sonnet-5-5
             --max-turns 20
             --max-budget-usd 1
             --bare
@@ -117,6 +123,22 @@ jobs:
             --permission-mode dontAsk
             --allowedTools "Read,Grep,Glob"
             --json-schema '{"type":"object","properties":{"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","properties":{"severity":{"type":"string","enum":["blocker","warning","note"]},"condition":{"type":"integer"},"file":{"type":"string"},"line":{"type":"integer"},"message":{"type":"string"}},"required":["severity","condition","file","line","message"]}}},"required":["summary","findings"]}'
+
+      - name: "Діагностика курсу: вивід другого проходу"
+        if: always()
+        env:
+          EXEC: ${{ steps.verify.outputs.execution_file }}
+        run: mkdir -p "$RUNNER_TEMP/diag" && cp "$EXEC" "$RUNNER_TEMP/diag/exec-pass2.json" || true
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: review-run
+          path: |
+            review-input.md
+            candidates.json
+            ${{ runner.temp }}/diag/
+          if-no-files-found: warn
 
   publish:
     needs: review
@@ -149,9 +171,29 @@ jobs:
             set_status failure "PR не перевірено: немає результату від агента"
             exit 1
           fi
-          echo "$OUT" | jq --arg sha "$HEAD_SHA" '{commit_id: $sha, event: "COMMENT",
-            comments: [.findings[] | select(.severity != "note") | {path: .file, line: .line, side: "RIGHT",
-              body: "[\(.severity)] \(if .condition == 0 then "поза тікетом" else "умова \(.condition)" end): \(.message)"}]}' > review.json
+          # рядки нової версії файлів, які є в diff PR: на них GitHub приймає коментарі
+          gh pr diff "$PR_NUMBER" | awk '
+            /^diff --git / { file = ""; next }
+            /^\+\+\+ / { file = ($2 == "/dev/null") ? "" : substr($2, 3); next }
+            /^@@/ { split($3, h, ","); line = substr(h[1], 2) + 0; next }
+            /^[ +]/ && file != "" { print file ":" line; line++ }
+          ' > diff-lines.txt
+          if [ ! -s diff-lines.txt ]; then
+            set_status failure "PR не перевірено: у diff немає рядків для коментарів"
+            exit 1
+          fi
+          first=$(head -n 1 diff-lines.txt)
+          # зауваження поза diff ставимо на перший рядок diff з поміткою: тред лишається і блокує злиття
+          echo "$OUT" | jq --arg sha "$HEAD_SHA" --arg first "$first" --rawfile lines diff-lines.txt '
+            ($lines | split("\n")) as $ok
+            | {commit_id: $sha, event: "COMMENT",
+               comments: [.findings[] | select(.severity != "note")
+                 | ("\(.file):\(.line)") as $at
+                 | (any($ok[]; . == $at)) as $in
+                 | {path: (if $in then .file else ($first | split(":")[0]) end),
+                    line: (if $in then .line else ($first | split(":")[1] | tonumber) end),
+                    side: "RIGHT",
+                    body: "[\(.severity)] \(if .condition == 0 then "поза тікетом" else "умова \(.condition)" end)\(if $in then "" else " (\($at) поза diff)" end): \(.message)"}]}' > review.json
           if [ "$(jq '.comments | length' review.json)" -gt 0 ] &&
              ! gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" --input review.json > /dev/null; then
             set_status failure "PR не перевірено: GitHub не прийняв коментарі на рядках"
